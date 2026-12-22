@@ -1,0 +1,24 @@
+[project]
+name = "llm"
+version = "0.1.0"
+description = "Train and run a small GPT language model"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.3.2",
+    "torch>=2.8.0",
+]
+
+[project.optional-dependencies]
+experiments = [
+    "huggingface-hub>=0.34.4",
+    "matplotlib>=3.10.5",
+    "pandas>=2.3.2",
+    "tiktoken>=0.11.0",
+    "tensorflow>=2.15.0",
+    "tqdm>=4.67.1",
+    "transformers>=4.55.4",
+]
+
+[tool.uv]
+index-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
