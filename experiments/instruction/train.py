@@ -1,9 +1,17 @@
-import torch
 import json
+import sys
+from functools import partial
+from pathlib import Path
+
 import torch
-from torch.utils.data import Dataset
-from tokenizer import BPETokennizer
-from torch.utils.data import DataLoader
+from torch.utils.data import Dataset, DataLoader
+
+EXPERIMENTS_DIR = Path(__file__).resolve().parents[1]
+if str(EXPERIMENTS_DIR) not in sys.path:
+    sys.path.insert(0, str(EXPERIMENTS_DIR))
+
+from _bootstrap import PROJECT_DIR
+from llm.tokenizer import BPETokennizer
 
 # Listing 7.2 Implementing the prompt formatting function
 def format_input(entry):
@@ -119,81 +127,72 @@ def custom_collate_fn(
 
 
 
-with open(file="./data/instruction-data.json", mode="r") as f:
-    data = json.load(f)
-# model_input = format_input(data[50])
-# desired_response = f"\n\n### Response:\n{data[50]['output']}"
-# print(model_input + desired_response)
-# Listing 7.3 Partitioning the dataset
-train_portion = int(len(data) * 0.85) # 85% for training
-test_portion = int(len(data) * 0.1) # 10% for testing
-val_portion = len(data) - train_portion - test_portion # Remaining 5% for validation
+def main():
+    with open(PROJECT_DIR / "data" / "instruction-data.json", mode="r", encoding="utf-8") as f:
+        data = json.load(f)
 
-train_data = data[:train_portion]
-test_data = data[train_portion:train_portion + test_portion]
-val_data = data[train_portion + test_portion:]
+    # Listing 7.3 Partitioning the dataset
+    train_portion = int(len(data) * 0.85)  # 85% for training
+    test_portion = int(len(data) * 0.1)    # 10% for testing
+    val_portion = len(data) - train_portion - test_portion  # Remaining 5% for validation
 
-print("Training set length:", len(train_data))
-print("Validation set length:", len(val_data))
-print("Test set length:", len(test_data))
+    train_data = data[:train_portion]
+    test_data = data[train_portion:train_portion + test_portion]
+    val_data = data[train_portion + test_portion:]
 
-# inputs_1 = [0, 1, 2, 3, 4]
-# inputs_2 = [5, 6]
-# inputs_3 = [7, 8, 9]
-# batch = (
-#     inputs_1,
-#     inputs_2,
-#     inputs_3
-# )
-# print(custom_collate_draft_1(batch))
-# inputs, targets = custom_collate_fn(batch)
-# print(inputs)
-# print(targets)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-if torch.backends.mps.is_available():       #A
-    device = torch.device("mps")           #A
-print("Device:", device)
+    print("Training set length:", len(train_data))
+    print("Validation set length:", len(val_data))
+    print("Test set length:", len(test_data))
 
-from functools import partial
-customized_collate_fn = partial(custom_collate_fn, device=device,
-allowed_max_length=1024)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if torch.backends.mps.is_available():       #A
+        device = torch.device("mps")           #A
+    print("Device:", device)
 
-num_workers = 0
-batch_size = 8
-torch.manual_seed(123)
+    customized_collate_fn = partial(
+        custom_collate_fn, device=device, allowed_max_length=1024
+    )
 
-train_dataset = InstructionDataset(data=train_data, tokenizer=BPETokennizer.get_tokenizer())
-train_loader = DataLoader(
-    dataset=train_dataset,
-    batch_size=batch_size,
-    collate_fn=custom_collate_fn,
-    shuffle=True,
-    drop_last=True,
-    num_workers=num_workers
-)
+    num_workers = 0
+    batch_size = 8
+    torch.manual_seed(123)
+    tokenizer = BPETokennizer.get_tokenizer()
 
-val_dataset = InstructionDataset(val_data, tokenizer=BPETokennizer.get_tokenizer())
-val_loader = DataLoader(
-    val_dataset,
-    batch_size=batch_size,
-    collate_fn=customized_collate_fn,
-    shuffle=False,
-    drop_last=False,
-    num_workers=num_workers
-)
+    train_dataset = InstructionDataset(data=train_data, tokenizer=tokenizer)
+    train_loader = DataLoader(
+        dataset=train_dataset,
+        batch_size=batch_size,
+        collate_fn=customized_collate_fn,
+        shuffle=True,
+        drop_last=True,
+        num_workers=num_workers,
+    )
 
-test_dataset = InstructionDataset(test_data, tokenizer)
+    val_dataset = InstructionDataset(val_data, tokenizer=tokenizer)
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        collate_fn=customized_collate_fn,
+        shuffle=False,
+        drop_last=False,
+        num_workers=num_workers,
+    )
 
-test_loader = DataLoader(
-    test_dataset,
-    batch_size=batch_size,
-    collate_fn=customized_collate_fn,
-    shuffle=False,
-    drop_last=False,
-    num_workers=num_workers
-)
+    test_dataset = InstructionDataset(test_data, tokenizer)
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        collate_fn=customized_collate_fn,
+        shuffle=False,
+        drop_last=False,
+        num_workers=num_workers,
+    )
 
-#A 如果操作系统支持并行的 Python 进程，你可以尝试增加此数值。
-for input_batch, target_batch in train_loader:
-    print("shape of input batch is:", input_batch.shape)
-    print("")
+    #A 如果操作系统支持并行的 Python 进程，你可以尝试增加此数值。
+    for input_batch, target_batch in train_loader:
+        print("shape of input batch is:", input_batch.shape)
+        print("")
+
+
+if __name__ == "__main__":
+    main()

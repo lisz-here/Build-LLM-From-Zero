@@ -4,12 +4,18 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from llm_architecture import GPTModel
-from dataloader import GPTDatasetV1
-from tokenizer import UTF8ByteTokenizer
-
-
-PROJECT_DIR = Path(__file__).resolve().parent
+from .dataloader import GPTDatasetV1
+from .env import (
+    PROJECT_DIR,
+    env_float,
+    env_int,
+    env_optional_int,
+    env_path,
+    env_str,
+    load_dotenv,
+)
+from .llm_architecture import GPTModel
+from .tokenizer import UTF8ByteTokenizer
 
 
 def choose_device(requested: str) -> torch.device:
@@ -44,41 +50,92 @@ def evaluate(model, data_loader, device, max_batches=None) -> float:
     return total_loss / batches
 
 
+def load_corpus(corpus_path: Path) -> tuple[str, int]:
+    """Load training text from a single .txt file or all .txt files in a directory."""
+    if corpus_path.is_file():
+        content = corpus_path.read_text(encoding="utf-8").strip()
+        if not content:
+            raise ValueError(f"Training text is empty: {corpus_path}")
+        return content, 1
+
+    if corpus_path.is_dir():
+        txt_files = sorted(p for p in corpus_path.rglob("*.txt") if p.is_file())
+        if not txt_files:
+            raise FileNotFoundError(
+                f"No .txt files found in corpus directory: {corpus_path}"
+            )
+        parts = []
+        for file_path in txt_files:
+            content = file_path.read_text(encoding="utf-8").strip()
+            if content:
+                parts.append(content)
+        if not parts:
+            raise ValueError(
+                f"All .txt files in corpus directory are empty: {corpus_path}"
+            )
+        return "\n\n".join(parts), len(parts)
+
+    raise FileNotFoundError(f"Training corpus not found: {corpus_path}")
+
+
 def parse_args(argv=None):
+    load_dotenv()
     parser = argparse.ArgumentParser(
-        description="Train a small GPT language model from a UTF-8 text file."
+        description="Train a small GPT language model from UTF-8 text files."
     )
     parser.add_argument(
+        "--corpus",
         "--text",
+        dest="corpus",
         type=Path,
-        default=PROJECT_DIR / "story.txt",
-        help="Training text file (default: story.txt)",
+        default=env_path("LLM_CORPUS_DIR", PROJECT_DIR / "data" / "pretrain"),
+        help="Training corpus directory or .txt file (env: LLM_CORPUS_DIR, default: data/pretrain)",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=PROJECT_DIR / "checkpoints" / "gpt-small.pt",
-        help="Output checkpoint path",
+        default=env_path(
+            "LLM_CHECKPOINT", PROJECT_DIR / "checkpoints" / "gpt-small.pt"
+        ),
+        help="Output checkpoint path (env: LLM_CHECKPOINT)",
     )
-    parser.add_argument("--epochs", type=int, default=5)
-    parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--context-length", type=int, default=128)
-    parser.add_argument("--embedding-dim", type=int, default=128)
-    parser.add_argument("--heads", type=int, default=4)
-    parser.add_argument("--layers", type=int, default=4)
-    parser.add_argument("--learning-rate", type=float, default=3e-4)
-    parser.add_argument("--validation-ratio", type=float, default=0.1)
+    parser.add_argument("--epochs", type=int, default=env_int("LLM_EPOCHS", 5))
+    parser.add_argument(
+        "--batch-size", type=int, default=env_int("LLM_BATCH_SIZE", 4)
+    )
+    parser.add_argument(
+        "--context-length",
+        type=int,
+        default=env_int("LLM_CONTEXT_LENGTH", 128),
+    )
+    parser.add_argument(
+        "--embedding-dim",
+        type=int,
+        default=env_int("LLM_EMBEDDING_DIM", 128),
+    )
+    parser.add_argument("--heads", type=int, default=env_int("LLM_HEADS", 4))
+    parser.add_argument("--layers", type=int, default=env_int("LLM_LAYERS", 4))
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        default=env_float("LLM_LEARNING_RATE", 3e-4),
+    )
+    parser.add_argument(
+        "--validation-ratio",
+        type=float,
+        default=env_float("LLM_VALIDATION_RATIO", 0.1),
+    )
     parser.add_argument(
         "--max-batches",
         type=int,
-        default=None,
-        help="Optional per-epoch batch limit for quick smoke runs",
+        default=env_optional_int("LLM_MAX_BATCHES", None),
+        help="Optional per-epoch batch limit for quick smoke runs (env: LLM_MAX_BATCHES)",
     )
-    parser.add_argument("--seed", type=int, default=123)
+    parser.add_argument("--seed", type=int, default=env_int("LLM_SEED", 123))
     parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda", "mps"),
-        default="auto",
+        default=env_str("LLM_DEVICE", "auto"),
     )
     args = parser.parse_args(argv)
 
@@ -99,10 +156,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
-    if not args.text.is_file():
-        raise FileNotFoundError(f"Training text not found: {args.text}")
-
-    text = args.text.read_text(encoding="utf-8").strip()
+    text, file_count = load_corpus(args.corpus)
     split_at = int(len(text) * (1 - args.validation_ratio))
     train_text, validation_text = text[:split_at], text[split_at:]
     tokenizer = UTF8ByteTokenizer()
@@ -146,6 +200,7 @@ def main(argv=None):
     model = GPTModel(config).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
     print(f"Device: {device}")
+    print(f"Corpus: {args.corpus} ({file_count} .txt file(s), {len(text)} chars)")
     print(
         f"Training sequences: {len(train_dataset)} | "
         f"Validation sequences: {len(validation_dataset)}"
@@ -190,7 +245,8 @@ def main(argv=None):
             "model_state_dict": model.state_dict(),
             "tokenizer": "utf8-byte-v1",
             "training": {
-                "text": str(args.text.resolve()),
+                "corpus": str(args.corpus.resolve()),
+                "file_count": file_count,
                 "epochs": args.epochs,
                 "seed": args.seed,
             },

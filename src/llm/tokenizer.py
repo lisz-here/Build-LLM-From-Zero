@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 import torch
 # Listing 2.3 Implementing a simple text tokenizer
 class SimpleTokenizerV1:
@@ -67,8 +68,10 @@ class UTF8ByteTokenizer:
 #B 在指定标点符号前替换空格
 
 # Listing 2.1 Reading in a short story as text sample into Python
-def generate_vocab():
-    with open(r"C:\Users\sizhe\Desktop\DevelopmentCode\dataset\story.txt", "r", encoding="utf-8") as f:
+def generate_vocab(text_path: Path | str | None = None):
+    if text_path is None:
+        text_path = Path(__file__).resolve().parents[2] / "data" / "pretrain" / "story.txt"
+    with open(text_path, "r", encoding="utf-8") as f:
         raw_text = f.read()
         print("Total number of character:", len(raw_text))
         print(raw_text[:99])

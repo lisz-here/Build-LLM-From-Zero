@@ -31,7 +31,7 @@ class GPTDatasetV1(Dataset):
                         shuffle=True, 
                         drop_last=True, 
                         num_workers=0):
-        from tokenizer import BPETokennizer
+        from .tokenizer import BPETokennizer
         tokenizer = BPETokennizer.get_tokenizer("gpt2")                       #A
         dataset = cls(txt, tokenizer, max_length, stride)      #B
         dataloader = DataLoader(

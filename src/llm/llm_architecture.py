@@ -2,7 +2,7 @@ import math
 
 import torch
 import torch.nn as nn
-from attention import MultiHeadAttention
+from .attention import MultiHeadAttention
 
 GPT_CONFIG_124M = {
     "vocab_size": 50257,    # Vocabulary size

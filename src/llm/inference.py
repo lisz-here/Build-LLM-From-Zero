@@ -3,32 +3,52 @@ from pathlib import Path
 
 import torch
 
-from llm_architecture import GPTModel, generate
-from tokenizer import BPETokennizer, UTF8ByteTokenizer, token_ids_to_text
-from train import choose_device
-
-
-PROJECT_DIR = Path(__file__).resolve().parent
+from .env import (
+    PROJECT_DIR,
+    env_float,
+    env_int,
+    env_path,
+    env_str,
+    load_dotenv,
+)
+from .llm_architecture import GPTModel, generate
+from .tokenizer import BPETokennizer, UTF8ByteTokenizer, token_ids_to_text
+from .train import choose_device
 
 
 def parse_args(argv=None):
+    load_dotenv()
     parser = argparse.ArgumentParser(
         description="Generate text using a checkpoint created by train.py."
     )
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=PROJECT_DIR / "checkpoints" / "gpt-small.pt",
-        help="Checkpoint produced by train.py",
+        default=env_path(
+            "LLM_CHECKPOINT", PROJECT_DIR / "checkpoints" / "gpt-small.pt"
+        ),
+        help="Checkpoint produced by train.py (env: LLM_CHECKPOINT)",
     )
-    parser.add_argument("--prompt", required=True, help="Text prompt")
-    parser.add_argument("--max-new-tokens", type=int, default=100)
-    parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--top-k", type=int, default=40)
+    parser.add_argument(
+        "--prompt",
+        default=env_str("LLM_PROMPT", "Once upon a time"),
+        help="Text prompt (env: LLM_PROMPT)",
+    )
+    parser.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=env_int("LLM_MAX_NEW_TOKENS", 100),
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=env_float("LLM_TEMPERATURE", 0.8),
+    )
+    parser.add_argument("--top-k", type=int, default=env_int("LLM_TOP_K", 40))
     parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda", "mps"),
-        default="auto",
+        default=env_str("LLM_DEVICE", "auto"),
     )
     args = parser.parse_args(argv)
     if args.max_new_tokens < 0:

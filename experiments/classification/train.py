@@ -1,15 +1,22 @@
-import torch
+import sys
 import time
 import json
-import pandas as pd
-import matplotlib.pyplot as plt
 from pathlib import Path
-from torch.utils.data import Dataset
-from tokenizer import BPETokennizer, text_to_token_ids, token_ids_to_text
-from torch.utils.data import DataLoader
-from transformers import GPT2Tokenizer, GPT2Model, GPT2LMHeadModel
-from llm_architecture import generate_text_simple, GPTModel
-from get_download import load_weights_from_hf
+
+import matplotlib.pyplot as plt
+import pandas as pd
+import torch
+from torch.utils.data import Dataset, DataLoader
+from transformers import GPT2LMHeadModel
+
+EXPERIMENTS_DIR = Path(__file__).resolve().parents[1]
+if str(EXPERIMENTS_DIR) not in sys.path:
+    sys.path.insert(0, str(EXPERIMENTS_DIR))
+
+from _bootstrap import PROJECT_DIR
+from llm.tokenizer import BPETokennizer
+from llm.llm_architecture import GPTModel
+from pretrained.gpt2_weights import load_weights_from_hf
 
 
 def save_model_hf(model, config: dict, save_dir: str):
@@ -199,20 +206,20 @@ num_epochs, eval_freq, eval_iter, tokenizer):
 #F 可选评估步骤
 #G 每个 epoch 后计算准确率
 if __name__ == "__main__":
-    model = GPT2Model.from_pretrained('/Users/lisz/Desktop/DevelopCode/llm/model_weights/openai-community/gpt2')
     tokenizer = BPETokennizer.get_tokenizer()
+    sms_data_dir = PROJECT_DIR / "data" / "sms_data"
     train_dataset = SpamDataset(
-        csv_file="/Users/lisz/Desktop/DevelopCode/llm/data/sms_data/train.csv",
+        csv_file=sms_data_dir / "train.csv",
         max_length=None,
         tokenizer=tokenizer
     )
     val_dataset = SpamDataset(
-        csv_file="/Users/lisz/Desktop/DevelopCode/llm/data/sms_data/validation.csv",
+        csv_file=sms_data_dir / "validation.csv",
         max_length=train_dataset.max_length,
         tokenizer=tokenizer
     )
     test_dataset = SpamDataset(
-        csv_file="/Users/lisz/Desktop/DevelopCode/llm/data/sms_data/test.csv",
+        csv_file=sms_data_dir / "test.csv",
         max_length=train_dataset.max_length,
         tokenizer=tokenizer
     )
@@ -304,7 +311,7 @@ if __name__ == "__main__":
         "drop_rate": settings["drop_rate"],
         "num_classes": num_classes
     }
-    save_model_hf(model, config, "review_classifier")
+    save_model_hf(model, config, PROJECT_DIR / "checkpoints" / "review_classifier")
 
 # with torch.no_grad():
 #     train_accuracy = calc_accuracy_loader(train_loader, model, device, num_batches=10)

@@ -1,22 +1,11 @@
-import argparse
+import sys
+from pathlib import Path
 
-from inference import main as inference_main
-from train import main as train_main
+SRC_DIR = Path(__file__).resolve().parent / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Train the GPT model or generate text from a checkpoint."
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("train", add_help=False)
-    subparsers.add_parser("infer", add_help=False)
-    args, remaining_args = parser.parse_known_args()
-
-    if args.command == "train":
-        train_main(remaining_args)
-    else:
-        inference_main(remaining_args)
+from llm.cli import main
 
 
 if __name__ == "__main__":
