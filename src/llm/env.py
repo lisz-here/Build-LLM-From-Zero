@@ -27,6 +27,8 @@ def load_dotenv(env_path: Path | None = None) -> None:
 
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
+        elif value.startswith("#"):
+            value = ""
         else:
             # Strip inline comments in unquoted values: KEY=123 # comment
             value = value.split(" #", 1)[0].strip()
