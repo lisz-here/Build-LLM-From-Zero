@@ -68,3 +68,15 @@ def env_path(name: str, default: Path, base_dir: Path = PROJECT_DIR) -> Path:
         return default
     path = Path(value.strip())
     return path if path.is_absolute() else (base_dir / path)
+
+
+def env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return default
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    return default

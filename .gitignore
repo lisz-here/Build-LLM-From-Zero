@@ -11,6 +11,5 @@ wheels/
 
 # Local and generated artifacts
 .DS_Store
-.env
 /review_classifier.pth
 /checkpoints/

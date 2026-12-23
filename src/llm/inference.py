@@ -12,8 +12,8 @@ from .env import (
     load_dotenv,
 )
 from .llm_architecture import GPTModel, generate
-from .tokenizer import BPETokennizer, UTF8ByteTokenizer, token_ids_to_text
-from .train import choose_device
+from .tokenizer import token_ids_to_text
+from .train import choose_device, get_tokenizer
 
 
 def parse_args(argv=None):
@@ -82,12 +82,7 @@ def main(argv=None):
         )
 
     tokenizer_name = checkpoint.get("tokenizer", "gpt2")
-    if tokenizer_name == "utf8-byte-v1":
-        tokenizer = UTF8ByteTokenizer()
-    elif tokenizer_name == "gpt2":
-        tokenizer = BPETokennizer.get_tokenizer()
-    else:
-        raise ValueError(f"Unsupported checkpoint tokenizer: {tokenizer_name}")
+    tokenizer, _, _ = get_tokenizer(tokenizer_name)
     model = GPTModel(checkpoint["config"]).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()

@@ -1,10 +1,12 @@
 import argparse
+import math
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
 
-from .dataloader import GPTDatasetV1
+from .dataloader import build_pretrain_datasets, parse_mix_weights
 from .env import (
     PROJECT_DIR,
     env_float,
@@ -15,7 +17,7 @@ from .env import (
     load_dotenv,
 )
 from .llm_architecture import GPTModel
-from .tokenizer import UTF8ByteTokenizer
+from .tokenizer import BPETokennizer, UTF8ByteTokenizer
 
 
 def choose_device(requested: str) -> torch.device:
@@ -28,7 +30,61 @@ def choose_device(requested: str) -> torch.device:
     return torch.device("cpu")
 
 
-def evaluate(model, data_loader, device, max_batches=None) -> float:
+def get_tokenizer(name: str):
+    if name == "utf8-byte-v1":
+        return UTF8ByteTokenizer(), "utf8-byte-v1", UTF8ByteTokenizer.vocab_size
+    if name == "gpt2":
+        try:
+            tok = BPETokennizer.get_tokenizer("gpt2")
+        except ImportError as exc:
+            raise ImportError(
+                "GPT-2 BPE tokenizer requires `tiktoken`. Install it with "
+                "`pip install tiktoken` (or `uv sync --extra experiments`), "
+                "or set LLM_TOKENIZER=utf8-byte-v1."
+            ) from exc
+        return tok, "gpt2", tok.n_vocab
+    raise ValueError(f"Unsupported tokenizer: {name}")
+
+
+def build_optimizer(model: torch.nn.Module, lr: float, weight_decay: float) -> torch.optim.AdamW:
+    """Apply weight decay only to 2D+ weight tensors, not biases or norms."""
+    decay_params = []
+    no_decay_params = []
+    seen_ids = set()
+    for param in model.parameters():
+        if not param.requires_grad or id(param) in seen_ids:
+            continue
+        seen_ids.add(id(param))
+        if param.dim() >= 2:
+            decay_params.append(param)
+        else:
+            no_decay_params.append(param)
+    groups = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95))
+
+
+def get_lr(
+    step: int,
+    total_steps: int,
+    max_lr: float,
+    warmup_steps: int,
+    min_lr_ratio: float,
+) -> float:
+    min_lr = max_lr * min_lr_ratio
+    if warmup_steps > 0 and step < warmup_steps:
+        return max_lr * (step + 1) / warmup_steps
+    if total_steps <= warmup_steps:
+        return max_lr
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    progress = min(1.0, max(0.0, progress))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return min_lr + cosine * (max_lr - min_lr)
+
+
+def evaluate(model, data_loader, device, amp_ctx, max_batches=None) -> float:
     model.eval()
     total_loss = 0.0
     batches = 0
@@ -38,11 +94,12 @@ def evaluate(model, data_loader, device, max_batches=None) -> float:
                 break
             inputs = inputs.to(device)
             targets = targets.to(device)
-            logits = model(inputs)
-            loss = torch.nn.functional.cross_entropy(
-                logits.flatten(0, 1),
-                targets.flatten(),
-            )
+            with amp_ctx():
+                logits = model(inputs)
+                loss = torch.nn.functional.cross_entropy(
+                    logits.flatten(0, 1),
+                    targets.flatten(),
+                )
             total_loss += loss.item()
             batches += 1
     if batches == 0:
@@ -50,38 +107,10 @@ def evaluate(model, data_loader, device, max_batches=None) -> float:
     return total_loss / batches
 
 
-def load_corpus(corpus_path: Path) -> tuple[str, int]:
-    """Load training text from a single .txt file or all .txt files in a directory."""
-    if corpus_path.is_file():
-        content = corpus_path.read_text(encoding="utf-8").strip()
-        if not content:
-            raise ValueError(f"Training text is empty: {corpus_path}")
-        return content, 1
-
-    if corpus_path.is_dir():
-        txt_files = sorted(p for p in corpus_path.rglob("*.txt") if p.is_file())
-        if not txt_files:
-            raise FileNotFoundError(
-                f"No .txt files found in corpus directory: {corpus_path}"
-            )
-        parts = []
-        for file_path in txt_files:
-            content = file_path.read_text(encoding="utf-8").strip()
-            if content:
-                parts.append(content)
-        if not parts:
-            raise ValueError(
-                f"All .txt files in corpus directory are empty: {corpus_path}"
-            )
-        return "\n\n".join(parts), len(parts)
-
-    raise FileNotFoundError(f"Training corpus not found: {corpus_path}")
-
-
 def parse_args(argv=None):
     load_dotenv()
     parser = argparse.ArgumentParser(
-        description="Train a small GPT language model from UTF-8 text files."
+        description="Pretrain a small GPT language model from a UTF-8 corpus directory."
     )
     parser.add_argument(
         "--corpus",
@@ -89,7 +118,7 @@ def parse_args(argv=None):
         dest="corpus",
         type=Path,
         default=env_path("LLM_CORPUS_DIR", PROJECT_DIR / "data" / "pretrain"),
-        help="Training corpus directory or .txt file (env: LLM_CORPUS_DIR, default: data/pretrain)",
+        help="Training corpus directory or .txt file (env: LLM_CORPUS_DIR)",
     )
     parser.add_argument(
         "--output",
@@ -99,14 +128,31 @@ def parse_args(argv=None):
         ),
         help="Output checkpoint path (env: LLM_CHECKPOINT)",
     )
+    parser.add_argument(
+        "--tokenizer",
+        choices=("gpt2", "utf8-byte-v1"),
+        default=env_str("LLM_TOKENIZER", "gpt2"),
+        help="Tokenizer type (env: LLM_TOKENIZER, default: gpt2)",
+    )
     parser.add_argument("--epochs", type=int, default=env_int("LLM_EPOCHS", 5))
     parser.add_argument(
         "--batch-size", type=int, default=env_int("LLM_BATCH_SIZE", 4)
     )
     parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=env_int("LLM_GRAD_ACCUM_STEPS", 1),
+    )
+    parser.add_argument(
         "--context-length",
         type=int,
         default=env_int("LLM_CONTEXT_LENGTH", 128),
+    )
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=env_optional_int("LLM_STRIDE", None),
+        help="Sliding window stride (default: context_length // 2)",
     )
     parser.add_argument(
         "--embedding-dim",
@@ -116,14 +162,42 @@ def parse_args(argv=None):
     parser.add_argument("--heads", type=int, default=env_int("LLM_HEADS", 4))
     parser.add_argument("--layers", type=int, default=env_int("LLM_LAYERS", 4))
     parser.add_argument(
+        "--dropout", type=float, default=env_float("LLM_DROPOUT", 0.1)
+    )
+    parser.add_argument(
         "--learning-rate",
         type=float,
         default=env_float("LLM_LEARNING_RATE", 3e-4),
     )
     parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=env_float("LLM_WEIGHT_DECAY", 0.1),
+    )
+    parser.add_argument(
+        "--warmup-ratio",
+        type=float,
+        default=env_float("LLM_WARMUP_RATIO", 0.05),
+    )
+    parser.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=env_float("LLM_MIN_LR_RATIO", 0.1),
+    )
+    parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=env_float("LLM_GRAD_CLIP", 1.0),
+    )
+    parser.add_argument(
         "--validation-ratio",
         type=float,
         default=env_float("LLM_VALIDATION_RATIO", 0.1),
+    )
+    parser.add_argument(
+        "--mix-weights",
+        default=env_str("LLM_MIX_WEIGHTS", ""),
+        help="Optional per-source mixing weights, e.g. 'stories:0.7,wiki:0.3'",
     )
     parser.add_argument(
         "--max-batches",
@@ -139,12 +213,14 @@ def parse_args(argv=None):
     )
     args = parser.parse_args(argv)
 
-    if args.epochs < 1 or args.batch_size < 1:
-        parser.error("--epochs and --batch-size must be positive")
+    if args.epochs < 1 or args.batch_size < 1 or args.grad_accum_steps < 1:
+        parser.error("--epochs, --batch-size, and --grad-accum-steps must be positive")
     if args.context_length < 1 or args.embedding_dim < 1 or args.layers < 1:
         parser.error("model dimensions must be positive")
     if args.heads < 1 or args.embedding_dim % args.heads != 0:
         parser.error("--embedding-dim must be divisible by --heads")
+    if args.stride is not None and args.stride < 1:
+        parser.error("--stride must be positive")
     if args.learning_rate <= 0:
         parser.error("--learning-rate must be positive")
     if not 0 < args.validation_ratio < 1:
@@ -154,34 +230,59 @@ def parse_args(argv=None):
     return args
 
 
+def _save_checkpoint(
+    output_path: Path,
+    model: GPTModel,
+    config: dict,
+    tokenizer_name: str,
+    corpus: Path,
+    epochs: int,
+    seed: int,
+    best_val_loss: float,
+):
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "format_version": 2,
+            "config": config,
+            "model_state_dict": model.state_dict(),
+            "tokenizer": tokenizer_name,
+            "training": {
+                "corpus": str(corpus.resolve()),
+                "epochs": epochs,
+                "seed": seed,
+                "best_val_loss": best_val_loss,
+            },
+        },
+        output_path,
+    )
+
+
 def main(argv=None):
     args = parse_args(argv)
-    text, file_count = load_corpus(args.corpus)
-    split_at = int(len(text) * (1 - args.validation_ratio))
-    train_text, validation_text = text[:split_at], text[split_at:]
-    tokenizer = UTF8ByteTokenizer()
+    tokenizer, tokenizer_name, vocab_size = get_tokenizer(args.tokenizer)
+    stride = args.stride if args.stride is not None else max(1, args.context_length // 2)
+    mix_weights = parse_mix_weights(args.mix_weights)
+
     config = {
-        "vocab_size": tokenizer.vocab_size,
+        "vocab_size": vocab_size,
         "context_length": args.context_length,
         "emb_dim": args.embedding_dim,
         "n_heads": args.heads,
         "n_layers": args.layers,
-        "drop_rate": 0.1,
+        "drop_rate": args.dropout,
         "qkv_bias": False,
     }
 
-    train_dataset = GPTDatasetV1(
-        train_text, tokenizer, args.context_length, args.context_length
+    train_dataset, validation_dataset, source_stats = build_pretrain_datasets(
+        corpus_path=args.corpus,
+        tokenizer=tokenizer,
+        context_length=args.context_length,
+        stride=stride,
+        validation_ratio=args.validation_ratio,
+        mix_weights=mix_weights,
+        seed=args.seed,
     )
-    validation_dataset = GPTDatasetV1(
-        validation_text, tokenizer, args.context_length, args.context_length
-    )
-    if not len(train_dataset) or not len(validation_dataset):
-        raise ValueError(
-            "Training and validation splits must each contain at least "
-            f"{args.context_length + 1} GPT-2 tokens. Use a smaller "
-            "--context-length or a larger text file."
-        )
 
     torch.manual_seed(args.seed)
     train_loader = DataLoader(
@@ -196,64 +297,126 @@ def main(argv=None):
         shuffle=False,
         drop_last=False,
     )
+
     device = choose_device(args.device)
     model = GPTModel(config).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
-    print(f"Device: {device}")
-    print(f"Corpus: {args.corpus} ({file_count} .txt file(s), {len(text)} chars)")
-    print(
-        f"Training sequences: {len(train_dataset)} | "
-        f"Validation sequences: {len(validation_dataset)}"
+    total_params = sum(p.numel() for p in model.parameters())
+    optimizer = build_optimizer(model, args.learning_rate, args.weight_decay)
+
+    use_amp = device.type == "cuda"
+    amp_dtype = (
+        torch.bfloat16
+        if (use_amp and torch.cuda.is_bf16_supported())
+        else torch.float16
     )
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+
+    def amp_ctx():
+        if use_amp:
+            return torch.amp.autocast("cuda", dtype=amp_dtype)
+        return nullcontext()
+
+    batches_per_epoch = (
+        min(len(train_loader), args.max_batches)
+        if args.max_batches is not None
+        else len(train_loader)
+    )
+    steps_per_epoch = max(1, math.ceil(batches_per_epoch / args.grad_accum_steps))
+    total_steps = args.epochs * steps_per_epoch
+    warmup_steps = int(total_steps * args.warmup_ratio)
+
+    print(
+        f"Device: {device} | Tokenizer: {tokenizer_name} "
+        f"| Params: {total_params / 1e6:.2f}M"
+    )
+    for stat in source_stats:
+        print(
+            f"  Source [{stat['source']}]: {stat['files']} file(s), "
+            f"{stat['tokens']} tokens -> {stat['train_chunks']} train / "
+            f"{stat['val_chunks']} val chunks"
+        )
+    print(
+        f"Total sequences -> train: {len(train_dataset)} | "
+        f"val: {len(validation_dataset)} | stride: {stride}"
+    )
+
+    global_step = 0
+    best_val_loss = float("inf")
 
     for epoch in range(args.epochs):
         model.train()
         total_loss = 0.0
         batches = 0
+        optimizer.zero_grad(set_to_none=True)
+
         for batch_index, (inputs, targets) in enumerate(train_loader):
             if args.max_batches is not None and batch_index >= args.max_batches:
                 break
             inputs = inputs.to(device)
             targets = targets.to(device)
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(inputs)
-            loss = torch.nn.functional.cross_entropy(
-                logits.flatten(0, 1),
-                targets.flatten(),
-            )
-            loss.backward()
-            optimizer.step()
+
+            with amp_ctx():
+                logits = model(inputs)
+                loss = torch.nn.functional.cross_entropy(
+                    logits.flatten(0, 1),
+                    targets.flatten(),
+                )
+                scaled_loss = loss / args.grad_accum_steps
+
+            scaler.scale(scaled_loss).backward()
             total_loss += loss.item()
             batches += 1
 
+            is_last_batch = (batch_index + 1) == batches_per_epoch
+            if (batch_index + 1) % args.grad_accum_steps == 0 or is_last_batch:
+                lr = get_lr(
+                    global_step,
+                    total_steps,
+                    args.learning_rate,
+                    warmup_steps,
+                    args.min_lr_ratio,
+                )
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
+
+                if args.grad_clip > 0:
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+                global_step += 1
+
         if batches == 0:
             raise ValueError("No training batches were produced.")
+
         validation_loss = evaluate(
-            model, validation_loader, device, args.max_batches
+            model, validation_loader, device, amp_ctx, args.max_batches
         )
+        improved = ""
+        if validation_loss < best_val_loss:
+            best_val_loss = validation_loss
+            _save_checkpoint(
+                args.output,
+                model,
+                config,
+                tokenizer_name,
+                args.corpus,
+                args.epochs,
+                args.seed,
+                best_val_loss,
+            )
+            improved = " [saved best]"
+
         print(
             f"Epoch {epoch + 1}/{args.epochs} | "
+            f"lr: {optimizer.param_groups[0]['lr']:.2e} | "
             f"train loss: {total_loss / batches:.4f} | "
-            f"validation loss: {validation_loss:.4f}"
+            f"val loss: {validation_loss:.4f}{improved}"
         )
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "format_version": 1,
-            "config": config,
-            "model_state_dict": model.state_dict(),
-            "tokenizer": "utf8-byte-v1",
-            "training": {
-                "corpus": str(args.corpus.resolve()),
-                "file_count": file_count,
-                "epochs": args.epochs,
-                "seed": args.seed,
-            },
-        },
-        args.output,
-    )
-    print(f"Checkpoint saved to: {args.output}")
+    print(f"Best checkpoint saved to: {args.output} (val loss: {best_val_loss:.4f})")
 
 
 if __name__ == "__main__":
