@@ -58,16 +58,28 @@ class GPTDatasetV1(Dataset):
 
 
 class TokenChunkDataset(Dataset):
-    """Dataset built from pre-tokenized chunks of (input_ids, target_ids)."""
+    """Memory-efficient dataset slicing chunks on the fly from flat 1D token tensors."""
 
-    def __init__(self, chunks: list[tuple[torch.Tensor, torch.Tensor]]):
-        self.chunks = chunks
+    def __init__(
+        self,
+        source_tensors: list[torch.Tensor],
+        offsets: torch.Tensor,
+        context_length: int,
+    ):
+        self.source_tensors = source_tensors
+        self.offsets = offsets
+        self.context_length = context_length
 
     def __len__(self):
-        return len(self.chunks)
+        return self.offsets.shape[0]
 
     def __getitem__(self, idx):
-        return self.chunks[idx]
+        src_id = int(self.offsets[idx, 0].item())
+        start = int(self.offsets[idx, 1].item())
+        seq = self.source_tensors[src_id][start : start + self.context_length + 1].to(
+            torch.long
+        )
+        return seq[:-1], seq[1:]
 
 
 def _encode_files_to_tokens(files: list[Path], tokenizer) -> list[int]:
@@ -86,17 +98,12 @@ def _encode_files_to_tokens(files: list[Path], tokenizer) -> list[int]:
     return tokens
 
 
-def _chunk_tokens(
-    token_ids: list[int], context_length: int, stride: int
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
-    for i in range(0, len(token_ids) - context_length, stride):
-        input_chunk = torch.tensor(token_ids[i : i + context_length], dtype=torch.long)
-        target_chunk = torch.tensor(
-            token_ids[i + 1 : i + context_length + 1], dtype=torch.long
-        )
-        chunks.append((input_chunk, target_chunk))
-    return chunks
+def _chunk_offsets(
+    num_tokens: int, context_length: int, stride: int
+) -> list[int]:
+    if num_tokens <= context_length:
+        return []
+    return list(range(0, num_tokens - context_length, stride))
 
 
 def parse_mix_weights(raw: str | None) -> dict[str, float]:
@@ -149,8 +156,10 @@ def build_pretrain_datasets(
 ) -> tuple[TokenChunkDataset, TokenChunkDataset, list[dict]]:
     """Build train/validation datasets with per-source splitting and optional data mixing."""
     sources = _discover_sources(corpus_path)
-    per_source_train: dict[str, list[tuple[torch.Tensor, torch.Tensor]]] = {}
-    val_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
+    train_tensors: list[torch.Tensor] = []
+    val_tensors: list[torch.Tensor] = []
+    per_source_train: dict[str, list[tuple[int, int]]] = {}
+    val_pairs: list[tuple[int, int]] = []
     stats: list[dict] = []
 
     for name, files in sources.items():
@@ -161,20 +170,27 @@ def build_pretrain_datasets(
         train_tokens = tokens[:split_at]
         val_tokens = tokens[split_at:]
 
-        src_train_chunks = _chunk_tokens(train_tokens, context_length, stride)
-        src_val_chunks = _chunk_tokens(val_tokens, context_length, context_length)
-        if not src_train_chunks:
+        train_starts = _chunk_offsets(len(train_tokens), context_length, stride)
+        val_starts = _chunk_offsets(len(val_tokens), context_length, context_length)
+        if not train_starts:
             continue
 
-        per_source_train[name] = src_train_chunks
-        val_chunks.extend(src_val_chunks)
+        train_src_id = len(train_tensors)
+        train_tensors.append(torch.tensor(train_tokens, dtype=torch.int32))
+        per_source_train[name] = [(train_src_id, s) for s in train_starts]
+
+        if val_starts:
+            val_src_id = len(val_tensors)
+            val_tensors.append(torch.tensor(val_tokens, dtype=torch.int32))
+            val_pairs.extend((val_src_id, s) for s in val_starts)
+
         stats.append(
             {
                 "source": name,
                 "files": len(files),
                 "tokens": len(tokens),
-                "train_chunks": len(src_train_chunks),
-                "val_chunks": len(src_val_chunks),
+                "train_chunks": len(train_starts),
+                "val_chunks": len(val_starts),
             }
         )
 
@@ -183,32 +199,38 @@ def build_pretrain_datasets(
             "No source produced enough tokens for "
             f"context_length={context_length}. Add more text or lower --context-length."
         )
-    if not val_chunks:
+    if not val_pairs:
         # Fallback: take a small slice from train chunks if validation split is too small
-        for name, chunks in per_source_train.items():
-            if len(chunks) > 1:
-                val_chunks.append(chunks.pop())
+        for name, pairs in per_source_train.items():
+            if len(pairs) > 1:
+                val_tensors = train_tensors
+                val_pairs.append(pairs.pop())
+                break
 
     if mix_weights:
         rng = random.Random(seed)
         total_chunks = sum(len(c) for c in per_source_train.values())
-        active = {
-            k: mix_weights.get(k, 1.0) for k in per_source_train
-        }
+        active = {k: mix_weights.get(k, 1.0) for k in per_source_train}
         weight_sum = sum(active.values())
-        train_chunks: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for name, chunks in per_source_train.items():
+        train_pairs: list[tuple[int, int]] = []
+        for name, pairs in per_source_train.items():
             target_count = max(1, round(total_chunks * (active[name] / weight_sum)))
-            if target_count <= len(chunks):
-                train_chunks.extend(rng.sample(chunks, target_count))
+            if target_count <= len(pairs):
+                train_pairs.extend(rng.sample(pairs, target_count))
             else:
-                repeats, rem = divmod(target_count, len(chunks))
-                train_chunks.extend(chunks * repeats)
+                repeats, rem = divmod(target_count, len(pairs))
+                train_pairs.extend(pairs * repeats)
                 if rem:
-                    train_chunks.extend(rng.sample(chunks, rem))
+                    train_pairs.extend(rng.sample(pairs, rem))
     else:
-        train_chunks = [
-            chunk for chunks in per_source_train.values() for chunk in chunks
+        train_pairs = [
+            pair for pairs in per_source_train.values() for pair in pairs
         ]
 
-    return TokenChunkDataset(train_chunks), TokenChunkDataset(val_chunks), stats
+    train_offsets = torch.tensor(train_pairs, dtype=torch.int64)
+    val_offsets = torch.tensor(val_pairs, dtype=torch.int64)
+    return (
+        TokenChunkDataset(train_tensors, train_offsets, context_length),
+        TokenChunkDataset(val_tensors, val_offsets, context_length),
+        stats,
+    )

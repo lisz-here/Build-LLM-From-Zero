@@ -1,5 +1,6 @@
 import argparse
 import math
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -205,6 +206,12 @@ def parse_args(argv=None):
         default=env_optional_int("LLM_MAX_BATCHES", None),
         help="Optional per-epoch batch limit for quick smoke runs (env: LLM_MAX_BATCHES)",
     )
+    parser.add_argument(
+        "--log-interval",
+        type=int,
+        default=env_int("LLM_LOG_INTERVAL", 50),
+        help="Print training progress every N optimizer steps (env: LLM_LOG_INTERVAL)",
+    )
     parser.add_argument("--seed", type=int, default=env_int("LLM_SEED", 123))
     parser.add_argument(
         "--device",
@@ -274,6 +281,7 @@ def main(argv=None):
         "qkv_bias": False,
     }
 
+    print(f"Tokenizing corpus from {args.corpus} ({tokenizer_name})...", flush=True)
     train_dataset, validation_dataset, source_stats = build_pretrain_datasets(
         corpus_path=args.corpus,
         tokenizer=tokenizer,
@@ -284,21 +292,23 @@ def main(argv=None):
         seed=args.seed,
     )
 
+    device = choose_device(args.device)
+    pin_mem = device.type == "cuda"
     torch.manual_seed(args.seed)
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         drop_last=False,
+        pin_memory=pin_mem,
     )
     validation_loader = DataLoader(
         validation_dataset,
         batch_size=args.batch_size,
         shuffle=False,
         drop_last=False,
+        pin_memory=pin_mem,
     )
-
-    device = choose_device(args.device)
     model = GPTModel(config).to(device)
     total_params = sum(p.numel() for p in model.parameters())
     optimizer = build_optimizer(model, args.learning_rate, args.weight_decay)
@@ -346,14 +356,18 @@ def main(argv=None):
     for epoch in range(args.epochs):
         model.train()
         total_loss = 0.0
+        log_loss = 0.0
+        log_batches = 0
+        log_tokens = 0
+        log_start = time.time()
         batches = 0
         optimizer.zero_grad(set_to_none=True)
 
         for batch_index, (inputs, targets) in enumerate(train_loader):
             if args.max_batches is not None and batch_index >= args.max_batches:
                 break
-            inputs = inputs.to(device)
-            targets = targets.to(device)
+            inputs = inputs.to(device, non_blocking=pin_mem)
+            targets = targets.to(device, non_blocking=pin_mem)
 
             with amp_ctx():
                 logits = model(inputs)
@@ -364,7 +378,11 @@ def main(argv=None):
                 scaled_loss = loss / args.grad_accum_steps
 
             scaler.scale(scaled_loss).backward()
-            total_loss += loss.item()
+            loss_val = loss.item()
+            total_loss += loss_val
+            log_loss += loss_val
+            log_batches += 1
+            log_tokens += inputs.numel()
             batches += 1
 
             is_last_batch = (batch_index + 1) == batches_per_epoch
@@ -387,6 +405,24 @@ def main(argv=None):
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
+
+                if args.log_interval > 0 and (
+                    global_step % args.log_interval == 0 or is_last_batch
+                ):
+                    elapsed = max(1e-6, time.time() - log_start)
+                    tok_per_sec = log_tokens / elapsed
+                    print(
+                        f"  Epoch {epoch + 1}/{args.epochs} | "
+                        f"step {global_step}/{total_steps} | "
+                        f"lr: {lr:.2e} | "
+                        f"loss: {log_loss / log_batches:.4f} | "
+                        f"{tok_per_sec / 1000:.1f}k tok/s",
+                        flush=True,
+                    )
+                    log_loss = 0.0
+                    log_batches = 0
+                    log_tokens = 0
+                    log_start = time.time()
 
         if batches == 0:
             raise ValueError("No training batches were produced.")
