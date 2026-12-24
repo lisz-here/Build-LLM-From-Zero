@@ -465,6 +465,7 @@ def main(argv=None):
     swanlab_run = _init_swanlab(
         args, config, total_params, tokenizer_name, stride, total_steps
     )
+    print("Starting training loop...", flush=True)
 
     try:
         for epoch in range(args.epochs):
@@ -523,7 +524,9 @@ def main(argv=None):
                     global_step += 1
 
                     if args.log_interval > 0 and (
-                        global_step % args.log_interval == 0 or is_last_batch
+                        global_step == 1
+                        or global_step % args.log_interval == 0
+                        or is_last_batch
                     ):
                         elapsed = max(1e-6, time.time() - log_start)
                         tok_per_sec = log_tokens / elapsed

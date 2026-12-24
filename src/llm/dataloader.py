@@ -239,7 +239,7 @@ def build_pretrain_datasets(
 
 
 class MemmapShardDataset(Dataset):
-    """Zero-copy memory-mapped dataset for uint16 .bin token shards (supports GB-TB scale)."""
+    """Zero-copy memory-mapped dataset for uint16 .bin token shards (O(num_shards) RAM)."""
 
     def __init__(
         self,
@@ -254,10 +254,10 @@ class MemmapShardDataset(Dataset):
     ):
         self.shard_paths = shard_paths
         self.context_length = context_length
-        self.stride = stride
+        self.stride = stride if split == "train" else context_length
         self._memmaps: dict[int, np.ndarray] = {}
 
-        per_source_chunks: dict[str, list[tuple[int, int]]] = {}
+        entries: list[tuple[int, int, int, str]] = []
         for shard_idx, (path, length) in enumerate(zip(shard_paths, shard_lengths)):
             if length < context_length + 2:
                 continue
@@ -267,47 +267,58 @@ class MemmapShardDataset(Dataset):
             else:
                 start_bound, end_bound = split_at, length
 
-            if end_bound - start_bound <= context_length:
+            span = end_bound - start_bound - context_length
+            if span <= 0:
                 continue
-
+            num_chunks = (span + self.stride - 1) // self.stride
             source_name = path.parent.name if path.parent.name else "default"
-            step = stride if split == "train" else context_length
-            pairs = [
-                (shard_idx, offset)
-                for offset in range(start_bound, end_bound - context_length, step)
-            ]
-            if pairs:
-                per_source_chunks.setdefault(source_name, []).extend(pairs)
+            entries.append((shard_idx, start_bound, num_chunks, source_name))
 
-        if not per_source_chunks:
+        if not entries:
             raise ValueError(
                 f"No valid {split} chunks found in .bin shards for context_length={context_length}."
             )
 
+        # Optional shard-level mixing without materializing millions of chunk tuples
         if mix_weights and split == "train":
-            rng = random.Random(seed)
-            total_chunks = sum(len(v) for v in per_source_chunks.values())
-            active = {k: mix_weights.get(k, 1.0) for k in per_source_chunks}
+            per_source_counts: dict[str, int] = {}
+            for _, _, count, src in entries:
+                per_source_counts[src] = per_source_counts.get(src, 0) + count
+            total_chunks = sum(per_source_counts.values())
+            active = {src: mix_weights.get(src, 1.0) for src in per_source_counts}
             weight_sum = sum(active.values())
-            all_pairs: list[tuple[int, int]] = []
-            for name, pairs in per_source_chunks.items():
-                target_count = max(1, round(total_chunks * (active[name] / weight_sum)))
-                if target_count <= len(pairs):
-                    all_pairs.extend(rng.sample(pairs, target_count))
-                else:
-                    repeats, rem = divmod(target_count, len(pairs))
-                    all_pairs.extend(pairs * repeats)
-                    if rem:
-                        all_pairs.extend(rng.sample(pairs, rem))
-        else:
-            all_pairs = [
-                pair for pairs in per_source_chunks.values() for pair in pairs
-            ]
 
-        self.index_map = np.asarray(all_pairs, dtype=np.int64)
+            rng = random.Random(seed)
+            by_source: dict[str, list[tuple[int, int, int, str]]] = {}
+            for entry in entries:
+                by_source.setdefault(entry[3], []).append(entry)
+
+            mixed_entries: list[tuple[int, int, int, str]] = []
+            for src, src_entries in by_source.items():
+                target_chunks = max(1, round(total_chunks * (active[src] / weight_sum)))
+                src_total = per_source_counts[src]
+                if target_chunks <= src_total:
+                    acc = 0
+                    shuffled = src_entries[:]
+                    rng.shuffle(shuffled)
+                    for e in shuffled:
+                        mixed_entries.append(e)
+                        acc += e[2]
+                        if acc >= target_chunks:
+                            break
+                else:
+                    repeats = max(1, round(target_chunks / src_total))
+                    mixed_entries.extend(src_entries * repeats)
+            entries = mixed_entries
+
+        self.shard_indices = np.array([e[0] for e in entries], dtype=np.int32)
+        self.start_bounds = np.array([e[1] for e in entries], dtype=np.int64)
+        counts = np.array([e[2] for e in entries], dtype=np.int64)
+        self.cum_chunks = np.cumsum(counts)
+        self.total_chunks = int(self.cum_chunks[-1])
 
     def __len__(self):
-        return len(self.index_map)
+        return self.total_chunks
 
     def _get_memmap(self, shard_idx: int) -> np.ndarray:
         mm = self._memmaps.get(shard_idx)
@@ -317,8 +328,12 @@ class MemmapShardDataset(Dataset):
         return mm
 
     def __getitem__(self, idx):
-        shard_idx = int(self.index_map[idx, 0])
-        offset = int(self.index_map[idx, 1])
+        entry_idx = int(np.searchsorted(self.cum_chunks, idx, side="right"))
+        prev_cum = int(self.cum_chunks[entry_idx - 1]) if entry_idx > 0 else 0
+        local_chunk = idx - prev_cum
+        shard_idx = int(self.shard_indices[entry_idx])
+        offset = int(self.start_bounds[entry_idx]) + local_chunk * self.stride
+
         mm = self._get_memmap(shard_idx)
         seq = torch.from_numpy(
             mm[offset : offset + self.context_length + 1].astype(np.int64)
