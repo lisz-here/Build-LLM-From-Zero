@@ -483,6 +483,8 @@ def main(argv=None):
             for batch_index, (inputs, targets) in enumerate(train_loader):
                 if args.max_batches is not None and batch_index >= args.max_batches:
                     break
+                if epoch == 0 and batch_index == 0:
+                    print("First batch loaded, running step 1...", flush=True)
                 inputs = inputs.to(device, non_blocking=pin_mem)
                 targets = targets.to(device, non_blocking=pin_mem)
 
