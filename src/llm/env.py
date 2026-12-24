@@ -5,35 +5,36 @@ PROJECT_DIR = Path(__file__).resolve().parents[2]
 
 
 def load_dotenv(env_path: Path | None = None) -> None:
-    """Load KEY=VALUE pairs from a .env file without overriding existing env vars."""
-    path = env_path or (PROJECT_DIR / ".env")
-    if not path.is_file():
-        return
-
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
-        if "=" not in line:
+    """Load KEY=VALUE pairs from .env.local (if present) and .env without overriding existing env vars."""
+    paths = [env_path] if env_path is not None else [PROJECT_DIR / ".env.local", PROJECT_DIR / ".env"]
+    for path in paths:
+        if not path.is_file():
             continue
 
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip()
-        if not key:
-            continue
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if "=" not in line:
+                continue
 
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-        elif value.startswith("#"):
-            value = ""
-        else:
-            # Strip inline comments in unquoted values: KEY=123 # comment
-            value = value.split(" #", 1)[0].strip()
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if not key:
+                continue
 
-        os.environ.setdefault(key, value)
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            elif value.startswith("#"):
+                value = ""
+            else:
+                # Strip inline comments in unquoted values: KEY=123 # comment
+                value = value.split(" #", 1)[0].strip()
+
+            os.environ.setdefault(key, value)
 
 
 def env_str(name: str, default: str) -> str:

@@ -1,5 +1,6 @@
 import argparse
 import math
+import os
 import time
 from contextlib import nullcontext
 from pathlib import Path
@@ -15,6 +16,7 @@ from .dataloader import (
 )
 from .env import (
     PROJECT_DIR,
+    env_bool,
     env_float,
     env_int,
     env_optional_int,
@@ -237,6 +239,22 @@ def parse_args(argv=None):
     )
     parser.add_argument("--seed", type=int, default=env_int("LLM_SEED", 123))
     parser.add_argument(
+        "--swanlab",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("LLM_SWANLAB_ENABLED", True),
+        help="Enable SwanLab training visualization (env: LLM_SWANLAB_ENABLED)",
+    )
+    parser.add_argument(
+        "--swanlab-project",
+        default=env_str("LLM_SWANLAB_PROJECT", "Build-LLM-From-Zero"),
+        help="SwanLab project name (env: LLM_SWANLAB_PROJECT)",
+    )
+    parser.add_argument(
+        "--swanlab-run-name",
+        default=env_str("LLM_SWANLAB_RUN_NAME", ""),
+        help="Optional SwanLab run name (env: LLM_SWANLAB_RUN_NAME)",
+    )
+    parser.add_argument(
         "--device",
         choices=("auto", "cpu", "cuda", "mps"),
         default=env_str("LLM_DEVICE", "auto"),
@@ -262,6 +280,47 @@ def parse_args(argv=None):
     if args.save_interval is not None and args.save_interval < 1:
         parser.error("--save-interval must be positive")
     return args
+
+
+def _init_swanlab(args, config: dict, total_params: int, tokenizer_name: str, stride: int, total_steps: int):
+    if not args.swanlab:
+        return None
+    try:
+        import swanlab
+    except ImportError:
+        print("SwanLab not installed; skipping visualization (`pip install swanlab`).", flush=True)
+        return None
+
+    api_key = os.environ.get("SWANLAB_API_KEY", "").strip()
+    if api_key:
+        swanlab.login(api_key=api_key, save=False)
+
+    run_config = {
+        **config,
+        "tokenizer": tokenizer_name,
+        "total_params": total_params,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "grad_accum_steps": args.grad_accum_steps,
+        "stride": stride,
+        "learning_rate": args.learning_rate,
+        "weight_decay": args.weight_decay,
+        "warmup_ratio": args.warmup_ratio,
+        "min_lr_ratio": args.min_lr_ratio,
+        "grad_clip": args.grad_clip,
+        "total_steps": total_steps,
+    }
+    init_kwargs = {
+        "project": args.swanlab_project,
+        "config": run_config,
+    }
+    if args.swanlab_run_name:
+        init_kwargs["experiment_name"] = args.swanlab_run_name
+    if not api_key:
+        init_kwargs["mode"] = "local"
+        print("SWANLAB_API_KEY not set; running SwanLab in local mode.", flush=True)
+
+    return swanlab.init(**init_kwargs)
 
 
 def _save_checkpoint(
@@ -403,135 +462,170 @@ def main(argv=None):
         else args.eval_batches
     )
     stop_training = False
+    swanlab_run = _init_swanlab(
+        args, config, total_params, tokenizer_name, stride, total_steps
+    )
 
-    for epoch in range(args.epochs):
-        if stop_training:
-            break
-        model.train()
-        total_loss = 0.0
-        log_loss = 0.0
-        log_batches = 0
-        log_tokens = 0
-        log_start = time.time()
-        batches = 0
-        optimizer.zero_grad(set_to_none=True)
-
-        for batch_index, (inputs, targets) in enumerate(train_loader):
-            if args.max_batches is not None and batch_index >= args.max_batches:
+    try:
+        for epoch in range(args.epochs):
+            if stop_training:
                 break
-            inputs = inputs.to(device, non_blocking=pin_mem)
-            targets = targets.to(device, non_blocking=pin_mem)
+            model.train()
+            total_loss = 0.0
+            log_loss = 0.0
+            log_batches = 0
+            log_tokens = 0
+            log_start = time.time()
+            batches = 0
+            optimizer.zero_grad(set_to_none=True)
 
-            with amp_ctx():
-                logits = model(inputs)
-                loss = torch.nn.functional.cross_entropy(
-                    logits.flatten(0, 1),
-                    targets.flatten(),
-                )
-                scaled_loss = loss / args.grad_accum_steps
-
-            scaler.scale(scaled_loss).backward()
-            loss_val = loss.item()
-            total_loss += loss_val
-            log_loss += loss_val
-            log_batches += 1
-            log_tokens += inputs.numel()
-            batches += 1
-
-            is_last_batch = (batch_index + 1) == batches_per_epoch
-            if (batch_index + 1) % args.grad_accum_steps == 0 or is_last_batch:
-                lr = get_lr(
-                    global_step,
-                    total_steps,
-                    args.learning_rate,
-                    warmup_steps,
-                    args.min_lr_ratio,
-                )
-                for group in optimizer.param_groups:
-                    group["lr"] = lr
-
-                if args.grad_clip > 0:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-
-                scaler.step(optimizer)
-                scaler.update()
-                optimizer.zero_grad(set_to_none=True)
-                global_step += 1
-
-                if args.log_interval > 0 and (
-                    global_step % args.log_interval == 0 or is_last_batch
-                ):
-                    elapsed = max(1e-6, time.time() - log_start)
-                    tok_per_sec = log_tokens / elapsed
-                    print(
-                        f"  Epoch {epoch + 1}/{args.epochs} | "
-                        f"step {global_step}/{total_steps} | "
-                        f"lr: {lr:.2e} | "
-                        f"loss: {log_loss / log_batches:.4f} | "
-                        f"{tok_per_sec / 1000:.1f}k tok/s",
-                        flush=True,
-                    )
-                    log_loss = 0.0
-                    log_batches = 0
-                    log_tokens = 0
-                    log_start = time.time()
-
-                if args.save_interval and global_step % args.save_interval == 0:
-                    mid_val_loss = evaluate(
-                        model, validation_loader, device, amp_ctx, eval_limit
-                    )
-                    model.train()
-                    mid_tag = ""
-                    if mid_val_loss < best_val_loss:
-                        best_val_loss = mid_val_loss
-                        _save_checkpoint(
-                            args.output,
-                            model,
-                            config,
-                            tokenizer_name,
-                            args.corpus,
-                            args.epochs,
-                            args.seed,
-                            best_val_loss,
-                        )
-                        mid_tag = " [saved best]"
-                    print(
-                        f"  [Eval step {global_step}] val loss: {mid_val_loss:.4f}{mid_tag}",
-                        flush=True,
-                    )
-
-                if args.max_steps is not None and global_step >= args.max_steps:
-                    stop_training = True
+            for batch_index, (inputs, targets) in enumerate(train_loader):
+                if args.max_batches is not None and batch_index >= args.max_batches:
                     break
+                inputs = inputs.to(device, non_blocking=pin_mem)
+                targets = targets.to(device, non_blocking=pin_mem)
 
-        if batches == 0:
-            raise ValueError("No training batches were produced.")
+                with amp_ctx():
+                    logits = model(inputs)
+                    loss = torch.nn.functional.cross_entropy(
+                        logits.flatten(0, 1),
+                        targets.flatten(),
+                    )
+                    scaled_loss = loss / args.grad_accum_steps
 
-        validation_loss = evaluate(
-            model, validation_loader, device, amp_ctx, eval_limit
-        )
-        improved = ""
-        if validation_loss < best_val_loss:
-            best_val_loss = validation_loss
-            _save_checkpoint(
-                args.output,
-                model,
-                config,
-                tokenizer_name,
-                args.corpus,
-                args.epochs,
-                args.seed,
-                best_val_loss,
+                scaler.scale(scaled_loss).backward()
+                loss_val = loss.item()
+                total_loss += loss_val
+                log_loss += loss_val
+                log_batches += 1
+                log_tokens += inputs.numel()
+                batches += 1
+
+                is_last_batch = (batch_index + 1) == batches_per_epoch
+                if (batch_index + 1) % args.grad_accum_steps == 0 or is_last_batch:
+                    lr = get_lr(
+                        global_step,
+                        total_steps,
+                        args.learning_rate,
+                        warmup_steps,
+                        args.min_lr_ratio,
+                    )
+                    for group in optimizer.param_groups:
+                        group["lr"] = lr
+
+                    if args.grad_clip > 0:
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+
+                    scaler.step(optimizer)
+                    scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    global_step += 1
+
+                    if args.log_interval > 0 and (
+                        global_step % args.log_interval == 0 or is_last_batch
+                    ):
+                        elapsed = max(1e-6, time.time() - log_start)
+                        tok_per_sec = log_tokens / elapsed
+                        avg_log_loss = log_loss / log_batches
+                        print(
+                            f"  Epoch {epoch + 1}/{args.epochs} | "
+                            f"step {global_step}/{total_steps} | "
+                            f"lr: {lr:.2e} | "
+                            f"loss: {avg_log_loss:.4f} | "
+                            f"{tok_per_sec / 1000:.1f}k tok/s",
+                            flush=True,
+                        )
+                        if swanlab_run is not None:
+                            swanlab_run.log(
+                                {
+                                    "train/loss": avg_log_loss,
+                                    "train/lr": lr,
+                                    "train/tok_per_sec": tok_per_sec,
+                                },
+                                step=global_step,
+                            )
+                        log_loss = 0.0
+                        log_batches = 0
+                        log_tokens = 0
+                        log_start = time.time()
+
+                    if args.save_interval and global_step % args.save_interval == 0:
+                        mid_val_loss = evaluate(
+                            model, validation_loader, device, amp_ctx, eval_limit
+                        )
+                        model.train()
+                        mid_tag = ""
+                        if mid_val_loss < best_val_loss:
+                            best_val_loss = mid_val_loss
+                            _save_checkpoint(
+                                args.output,
+                                model,
+                                config,
+                                tokenizer_name,
+                                args.corpus,
+                                args.epochs,
+                                args.seed,
+                                best_val_loss,
+                            )
+                            mid_tag = " [saved best]"
+                        if swanlab_run is not None:
+                            swanlab_run.log(
+                                {
+                                    "val/loss": mid_val_loss,
+                                    "val/best_loss": best_val_loss,
+                                },
+                                step=global_step,
+                            )
+                        print(
+                            f"  [Eval step {global_step}] val loss: {mid_val_loss:.4f}{mid_tag}",
+                            flush=True,
+                        )
+
+                    if args.max_steps is not None and global_step >= args.max_steps:
+                        stop_training = True
+                        break
+
+            if batches == 0:
+                raise ValueError("No training batches were produced.")
+
+            validation_loss = evaluate(
+                model, validation_loader, device, amp_ctx, eval_limit
             )
-            improved = " [saved best]"
+            improved = ""
+            if validation_loss < best_val_loss:
+                best_val_loss = validation_loss
+                _save_checkpoint(
+                    args.output,
+                    model,
+                    config,
+                    tokenizer_name,
+                    args.corpus,
+                    args.epochs,
+                    args.seed,
+                    best_val_loss,
+                )
+                improved = " [saved best]"
 
-        print(
-            f"Epoch {epoch + 1}/{args.epochs} | "
-            f"lr: {optimizer.param_groups[0]['lr']:.2e} | "
-            f"train loss: {total_loss / batches:.4f} | "
-            f"val loss: {validation_loss:.4f}{improved}"
-        )
+            if swanlab_run is not None:
+                swanlab_run.log(
+                    {
+                        "val/loss": validation_loss,
+                        "val/best_loss": best_val_loss,
+                        "epoch": epoch + 1,
+                    },
+                    step=global_step,
+                )
+
+            print(
+                f"Epoch {epoch + 1}/{args.epochs} | "
+                f"lr: {optimizer.param_groups[0]['lr']:.2e} | "
+                f"train loss: {total_loss / batches:.4f} | "
+                f"val loss: {validation_loss:.4f}{improved}"
+            )
+    finally:
+        if swanlab_run is not None:
+            swanlab_run.finish()
 
     print(f"Best checkpoint saved to: {args.output} (val loss: {best_val_loss:.4f})")
 
