@@ -1,6 +1,7 @@
 # Listing 2.5 A dataset for batched inputs and targets
 from pathlib import Path
 import random
+import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 
@@ -234,3 +235,143 @@ def build_pretrain_datasets(
         TokenChunkDataset(val_tensors, val_offsets, context_length),
         stats,
     )
+
+
+
+class MemmapShardDataset(Dataset):
+    """Zero-copy memory-mapped dataset for uint16 .bin token shards (supports GB-TB scale)."""
+
+    def __init__(
+        self,
+        shard_paths: list[Path],
+        shard_lengths: list[int],
+        context_length: int,
+        stride: int,
+        split: str = "train",
+        validation_ratio: float = 0.01,
+        mix_weights: dict[str, float] | None = None,
+        seed: int = 123,
+    ):
+        self.shard_paths = shard_paths
+        self.context_length = context_length
+        self.stride = stride
+        self._memmaps: dict[int, np.ndarray] = {}
+
+        per_source_chunks: dict[str, list[tuple[int, int]]] = {}
+        for shard_idx, (path, length) in enumerate(zip(shard_paths, shard_lengths)):
+            if length < context_length + 2:
+                continue
+            split_at = int(length * (1 - validation_ratio))
+            if split == "train":
+                start_bound, end_bound = 0, split_at
+            else:
+                start_bound, end_bound = split_at, length
+
+            if end_bound - start_bound <= context_length:
+                continue
+
+            source_name = path.parent.name if path.parent.name else "default"
+            step = stride if split == "train" else context_length
+            pairs = [
+                (shard_idx, offset)
+                for offset in range(start_bound, end_bound - context_length, step)
+            ]
+            if pairs:
+                per_source_chunks.setdefault(source_name, []).extend(pairs)
+
+        if not per_source_chunks:
+            raise ValueError(
+                f"No valid {split} chunks found in .bin shards for context_length={context_length}."
+            )
+
+        if mix_weights and split == "train":
+            rng = random.Random(seed)
+            total_chunks = sum(len(v) for v in per_source_chunks.values())
+            active = {k: mix_weights.get(k, 1.0) for k in per_source_chunks}
+            weight_sum = sum(active.values())
+            all_pairs: list[tuple[int, int]] = []
+            for name, pairs in per_source_chunks.items():
+                target_count = max(1, round(total_chunks * (active[name] / weight_sum)))
+                if target_count <= len(pairs):
+                    all_pairs.extend(rng.sample(pairs, target_count))
+                else:
+                    repeats, rem = divmod(target_count, len(pairs))
+                    all_pairs.extend(pairs * repeats)
+                    if rem:
+                        all_pairs.extend(rng.sample(pairs, rem))
+        else:
+            all_pairs = [
+                pair for pairs in per_source_chunks.values() for pair in pairs
+            ]
+
+        self.index_map = np.asarray(all_pairs, dtype=np.int64)
+
+    def __len__(self):
+        return len(self.index_map)
+
+    def _get_memmap(self, shard_idx: int) -> np.ndarray:
+        mm = self._memmaps.get(shard_idx)
+        if mm is None:
+            mm = np.memmap(self.shard_paths[shard_idx], dtype=np.uint16, mode="r")
+            self._memmaps[shard_idx] = mm
+        return mm
+
+    def __getitem__(self, idx):
+        shard_idx = int(self.index_map[idx, 0])
+        offset = int(self.index_map[idx, 1])
+        mm = self._get_memmap(shard_idx)
+        seq = torch.from_numpy(
+            mm[offset : offset + self.context_length + 1].astype(np.int64)
+        )
+        return seq[:-1], seq[1:]
+
+
+def discover_bin_shards(corpus_path: Path) -> list[Path]:
+    if corpus_path.is_file() and corpus_path.suffix == ".bin":
+        return [corpus_path]
+    if corpus_path.is_dir():
+        return sorted(p for p in corpus_path.rglob("*.bin") if p.is_file())
+    return []
+
+
+def build_shard_datasets(
+    shard_paths: list[Path],
+    context_length: int,
+    stride: int,
+    validation_ratio: float,
+    mix_weights: dict[str, float] | None = None,
+    seed: int = 123,
+) -> tuple[MemmapShardDataset, MemmapShardDataset, list[dict]]:
+    """Build memory-mapped train/val datasets from uint16 .bin token shards."""
+    shard_lengths = [p.stat().st_size // 2 for p in shard_paths]
+    train_ds = MemmapShardDataset(
+        shard_paths=shard_paths,
+        shard_lengths=shard_lengths,
+        context_length=context_length,
+        stride=stride,
+        split="train",
+        validation_ratio=validation_ratio,
+        mix_weights=mix_weights,
+        seed=seed,
+    )
+    val_ds = MemmapShardDataset(
+        shard_paths=shard_paths,
+        shard_lengths=shard_lengths,
+        context_length=context_length,
+        stride=stride,
+        split="val",
+        validation_ratio=validation_ratio,
+        mix_weights=None,
+        seed=seed,
+    )
+
+    by_source: dict[str, dict] = {}
+    for path, length in zip(shard_paths, shard_lengths):
+        src = path.parent.name if path.parent.name else "default"
+        entry = by_source.setdefault(
+            src, {"source": src, "files": 0, "tokens": 0, "train_chunks": 0, "val_chunks": 0}
+        )
+        entry["files"] += 1
+        entry["tokens"] += length
+
+    return train_ds, val_ds, list(by_source.values())

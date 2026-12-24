@@ -7,7 +7,12 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from .dataloader import build_pretrain_datasets, parse_mix_weights
+from .dataloader import (
+    build_pretrain_datasets,
+    build_shard_datasets,
+    discover_bin_shards,
+    parse_mix_weights,
+)
 from .env import (
     PROJECT_DIR,
     env_float,
@@ -207,6 +212,24 @@ def parse_args(argv=None):
         help="Optional per-epoch batch limit for quick smoke runs (env: LLM_MAX_BATCHES)",
     )
     parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=env_optional_int("LLM_MAX_STEPS", None),
+        help="Optional global optimizer step limit for large shard corpora (env: LLM_MAX_STEPS)",
+    )
+    parser.add_argument(
+        "--save-interval",
+        type=int,
+        default=env_optional_int("LLM_SAVE_INTERVAL", None),
+        help="Optional step interval to evaluate and save best checkpoint mid-epoch (env: LLM_SAVE_INTERVAL)",
+    )
+    parser.add_argument(
+        "--eval-batches",
+        type=int,
+        default=env_int("LLM_EVAL_BATCHES", 50),
+        help="Max validation batches per evaluation (env: LLM_EVAL_BATCHES)",
+    )
+    parser.add_argument(
         "--log-interval",
         type=int,
         default=env_int("LLM_LOG_INTERVAL", 50),
@@ -234,6 +257,10 @@ def parse_args(argv=None):
         parser.error("--validation-ratio must be between 0 and 1")
     if args.max_batches is not None and args.max_batches < 1:
         parser.error("--max-batches must be positive")
+    if args.max_steps is not None and args.max_steps < 1:
+        parser.error("--max-steps must be positive")
+    if args.save_interval is not None and args.save_interval < 1:
+        parser.error("--save-interval must be positive")
     return args
 
 
@@ -281,16 +308,31 @@ def main(argv=None):
         "qkv_bias": False,
     }
 
-    print(f"Tokenizing corpus from {args.corpus} ({tokenizer_name})...", flush=True)
-    train_dataset, validation_dataset, source_stats = build_pretrain_datasets(
-        corpus_path=args.corpus,
-        tokenizer=tokenizer,
-        context_length=args.context_length,
-        stride=stride,
-        validation_ratio=args.validation_ratio,
-        mix_weights=mix_weights,
-        seed=args.seed,
-    )
+    shard_paths = discover_bin_shards(args.corpus)
+    if shard_paths:
+        print(
+            f"Loading {len(shard_paths)} uint16 .bin shard(s) from {args.corpus}...",
+            flush=True,
+        )
+        train_dataset, validation_dataset, source_stats = build_shard_datasets(
+            shard_paths=shard_paths,
+            context_length=args.context_length,
+            stride=stride,
+            validation_ratio=args.validation_ratio,
+            mix_weights=mix_weights,
+            seed=args.seed,
+        )
+    else:
+        print(f"Tokenizing corpus from {args.corpus} ({tokenizer_name})...", flush=True)
+        train_dataset, validation_dataset, source_stats = build_pretrain_datasets(
+            corpus_path=args.corpus,
+            tokenizer=tokenizer,
+            context_length=args.context_length,
+            stride=stride,
+            validation_ratio=args.validation_ratio,
+            mix_weights=mix_weights,
+            seed=args.seed,
+        )
 
     device = choose_device(args.device)
     pin_mem = device.type == "cuda"
@@ -332,7 +374,11 @@ def main(argv=None):
         else len(train_loader)
     )
     steps_per_epoch = max(1, math.ceil(batches_per_epoch / args.grad_accum_steps))
-    total_steps = args.epochs * steps_per_epoch
+    total_steps = (
+        min(args.epochs * steps_per_epoch, args.max_steps)
+        if args.max_steps is not None
+        else args.epochs * steps_per_epoch
+    )
     warmup_steps = int(total_steps * args.warmup_ratio)
 
     print(
@@ -342,18 +388,25 @@ def main(argv=None):
     for stat in source_stats:
         print(
             f"  Source [{stat['source']}]: {stat['files']} file(s), "
-            f"{stat['tokens']} tokens -> {stat['train_chunks']} train / "
-            f"{stat['val_chunks']} val chunks"
+            f"{stat['tokens']:,} tokens"
         )
     print(
-        f"Total sequences -> train: {len(train_dataset)} | "
-        f"val: {len(validation_dataset)} | stride: {stride}"
+        f"Total sequences -> train: {len(train_dataset):,} | "
+        f"val: {len(validation_dataset):,} | stride: {stride}"
     )
 
     global_step = 0
     best_val_loss = float("inf")
+    eval_limit = (
+        min(args.eval_batches, args.max_batches)
+        if args.max_batches is not None
+        else args.eval_batches
+    )
+    stop_training = False
 
     for epoch in range(args.epochs):
+        if stop_training:
+            break
         model.train()
         total_loss = 0.0
         log_loss = 0.0
@@ -424,11 +477,39 @@ def main(argv=None):
                     log_tokens = 0
                     log_start = time.time()
 
+                if args.save_interval and global_step % args.save_interval == 0:
+                    mid_val_loss = evaluate(
+                        model, validation_loader, device, amp_ctx, eval_limit
+                    )
+                    model.train()
+                    mid_tag = ""
+                    if mid_val_loss < best_val_loss:
+                        best_val_loss = mid_val_loss
+                        _save_checkpoint(
+                            args.output,
+                            model,
+                            config,
+                            tokenizer_name,
+                            args.corpus,
+                            args.epochs,
+                            args.seed,
+                            best_val_loss,
+                        )
+                        mid_tag = " [saved best]"
+                    print(
+                        f"  [Eval step {global_step}] val loss: {mid_val_loss:.4f}{mid_tag}",
+                        flush=True,
+                    )
+
+                if args.max_steps is not None and global_step >= args.max_steps:
+                    stop_training = True
+                    break
+
         if batches == 0:
             raise ValueError("No training batches were produced.")
 
         validation_loss = evaluate(
-            model, validation_loader, device, amp_ctx, args.max_batches
+            model, validation_loader, device, amp_ctx, eval_limit
         )
         improved = ""
         if validation_loss < best_val_loss:
