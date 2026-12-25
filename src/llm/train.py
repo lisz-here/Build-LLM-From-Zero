@@ -444,11 +444,12 @@ def main(argv=None):
         else len(train_loader)
     )
     steps_per_epoch = max(1, math.ceil(batches_per_epoch / args.grad_accum_steps))
-    total_steps = (
-        min(args.epochs * steps_per_epoch, args.max_steps)
-        if args.max_steps is not None
-        else args.epochs * steps_per_epoch
-    )
+    if args.max_steps is not None:
+        total_steps = args.max_steps
+        max_epochs = max(1, math.ceil(total_steps / steps_per_epoch))
+    else:
+        total_steps = args.epochs * steps_per_epoch
+        max_epochs = args.epochs
     warmup_steps = int(total_steps * args.warmup_ratio)
 
     print(
@@ -503,7 +504,7 @@ def main(argv=None):
     print("Starting training loop...", flush=True)
 
     try:
-        for epoch in range(args.epochs):
+        for epoch in range(max_epochs):
             if stop_training:
                 break
             model.train()
@@ -569,7 +570,7 @@ def main(argv=None):
                         tok_per_sec = log_tokens / elapsed
                         avg_log_loss = log_loss / log_batches
                         print(
-                            f"  Epoch {epoch + 1}/{args.epochs} | "
+                            f"  Epoch {epoch + 1}/{max_epochs} | "
                             f"step {global_step}/{total_steps} | "
                             f"lr: {lr:.2e} | "
                             f"loss: {avg_log_loss:.4f} | "
@@ -686,7 +687,7 @@ def main(argv=None):
                 )
 
             print(
-                f"Epoch {epoch + 1}/{args.epochs} | "
+                f"Epoch {epoch + 1}/{max_epochs} | "
                 f"lr: {optimizer.param_groups[0]['lr']:.2e} | "
                 f"train loss: {total_loss / batches:.4f} | "
                 f"val loss: {validation_loss:.4f}{improved}"
