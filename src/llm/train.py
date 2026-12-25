@@ -223,7 +223,13 @@ def parse_args(argv=None):
         "--save-interval",
         type=int,
         default=env_optional_int("LLM_SAVE_INTERVAL", None),
-        help="Optional step interval to evaluate and save best checkpoint mid-epoch (env: LLM_SAVE_INTERVAL)",
+        help="Optional step interval to evaluate and save checkpoints mid-epoch (env: LLM_SAVE_INTERVAL)",
+    )
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("LLM_RESUME", True),
+        help="Auto-resume from .latest.pt if present and config matches (env: LLM_RESUME)",
     )
     parser.add_argument(
         "--eval-batches",
@@ -332,23 +338,28 @@ def _save_checkpoint(
     epochs: int,
     seed: int,
     best_val_loss: float,
+    optimizer: torch.optim.Optimizer | None = None,
+    global_step: int = 0,
 ):
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "format_version": 2,
-            "config": config,
-            "model_state_dict": model.state_dict(),
-            "tokenizer": tokenizer_name,
-            "training": {
-                "corpus": str(corpus.resolve()),
-                "epochs": epochs,
-                "seed": seed,
-                "best_val_loss": best_val_loss,
-            },
+    payload = {
+        "format_version": 2,
+        "config": config,
+        "model_state_dict": model.state_dict(),
+        "tokenizer": tokenizer_name,
+        "training": {
+            "corpus": str(corpus.resolve()),
+            "epochs": epochs,
+            "seed": seed,
+            "best_val_loss": best_val_loss,
+            "global_step": global_step,
         },
-        output_path,
-    )
+    }
+    if optimizer is not None:
+        payload["optimizer_state_dict"] = optimizer.state_dict()
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, output_path)
 
 
 def main(argv=None):
@@ -456,12 +467,36 @@ def main(argv=None):
 
     global_step = 0
     best_val_loss = float("inf")
+    latest_path = args.output.with_suffix(".latest.pt")
+    if args.resume and latest_path.is_file():
+        try:
+            ckpt = torch.load(latest_path, map_location=device, weights_only=True)
+            if isinstance(ckpt, dict) and ckpt.get("config") == config:
+                model.load_state_dict(ckpt["model_state_dict"])
+                if "optimizer_state_dict" in ckpt:
+                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                training_meta = ckpt.get("training", {})
+                global_step = int(training_meta.get("global_step", 0))
+                best_val_loss = float(training_meta.get("best_val_loss", float("inf")))
+                print(
+                    f"Resumed from {latest_path} at step {global_step} "
+                    f"(best_val_loss: {best_val_loss:.4f})",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Config changed; ignoring resume checkpoint {latest_path}.",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"Could not resume from {latest_path}: {exc}", flush=True)
+
     eval_limit = (
         min(args.eval_batches, args.max_batches)
         if args.max_batches is not None
         else args.eval_batches
     )
-    stop_training = False
+    stop_training = global_step >= total_steps
     swanlab_run = _init_swanlab(
         args, config, total_params, tokenizer_name, stride, total_steps
     )
@@ -572,8 +607,22 @@ def main(argv=None):
                                 args.epochs,
                                 args.seed,
                                 best_val_loss,
+                                optimizer=optimizer,
+                                global_step=global_step,
                             )
                             mid_tag = " [saved best]"
+                        _save_checkpoint(
+                            latest_path,
+                            model,
+                            config,
+                            tokenizer_name,
+                            args.corpus,
+                            args.epochs,
+                            args.seed,
+                            best_val_loss,
+                            optimizer=optimizer,
+                            global_step=global_step,
+                        )
                         if swanlab_run is not None:
                             swanlab_run.log(
                                 {
@@ -583,7 +632,7 @@ def main(argv=None):
                                 step=global_step,
                             )
                         print(
-                            f"  [Eval step {global_step}] val loss: {mid_val_loss:.4f}{mid_tag}",
+                            f"  [Eval step {global_step}] val loss: {mid_val_loss:.4f}{mid_tag} [saved latest]",
                             flush=True,
                         )
 
@@ -609,8 +658,22 @@ def main(argv=None):
                     args.epochs,
                     args.seed,
                     best_val_loss,
+                    optimizer=optimizer,
+                    global_step=global_step,
                 )
                 improved = " [saved best]"
+            _save_checkpoint(
+                latest_path,
+                model,
+                config,
+                tokenizer_name,
+                args.corpus,
+                args.epochs,
+                args.seed,
+                best_val_loss,
+                optimizer=optimizer,
+                global_step=global_step,
+            )
 
             if swanlab_run is not None:
                 swanlab_run.log(
